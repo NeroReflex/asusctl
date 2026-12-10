@@ -1,5 +1,5 @@
 name: New Device Support Request
-description: Request support for a new ASUS laptop model (Aura RGB, Fan Curves, AniMe Matrix, Slash Lighting)
+description: Request support for a new ASUS device (Aura RGB, Fan Curves, AniMe Matrix, Slash Lighting)
 title: "[Device Support]: "
 labels:
   - enhancement
@@ -8,48 +8,93 @@ body:
   - type: markdown
     attributes:
       value: |
-        ### Welcome! Let's get your ASUS device fully supported.
-        To add your laptop to `asusctl` and `rog-control-center`, we need exact hardware identification. Please run the commands below in your terminal and paste the outputs.
+        ### Welcome! Let's get your ASUS device supported.
+        Before submitting, please check these common paths first:
+        - **Title:** Please include your **model and board name** in the issue title above (e.g., `[Device Support]: ROG Strix G16 G614JVR`).
+        - **Missing CPU Power Limits (PPT / `asus-armoury`):** Do **not** use this form. Follow the instructions in **[#124 (PPT data collection thread)](https://github.com/OpenGamingCollective/asusctl/issues/124)** instead (`ThrottleGear_{board_name}.xml` and `asus-armoury.h` check).
+
+  - type: input
+    id: board-name
+    attributes:
+      label: 1. Laptop Model & Board Name
+      description: |
+        Provide your marketing model name and DMI board name (from `cat /sys/class/dmi/id/board_name`).
+      placeholder: "e.g., ASUS TUF Gaming A16 (FA608UM) / ROG Strix G16 (G614JVR)"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: support-scope
+    attributes:
+      label: 2. What Needs Support?
+      description: |
+        Select all areas that are missing or only partially working on your device.
+        *(For CPU power limit / PPT sliders, please use [#124](https://github.com/OpenGamingCollective/asusctl/issues/124) instead.)*
+      options:
+        - label: "Keyboard RGB / Aura modes or zones"
+        - label: "Additional lighting (Lightbar, Lid Logo, Rear Glow, AniMe Matrix, Slash)"
+        - label: "Fan Curves / Fan RPM / Thermal Profiles"
+        - label: "Battery Charge Limit / Backlight / Other"
 
   - type: textarea
-    id: asusctl-info
+    id: system-diagnostics
     attributes:
-      label: 1. System & Device Information
+      label: 3. System & Hardware Diagnostic Output
       description: |
-        Please run `asusctl info --show-supported` in your terminal and paste the **entire** output here.
-        *(This gives us the DMI Board Name, Product Family, and currently supported features).*
+        Run this command in your terminal and paste the entire output below.
+
+        ```sh
+        sh -c '
+        echo "=== OS & Kernel ==="
+        grep -E "^(PRETTY_NAME|VERSION_ID)=" /etc/os-release 2>/dev/null
+        uname -r
+        echo "=== DMI ==="
+        head -n1 /sys/class/dmi/id/product_family /sys/class/dmi/id/product_name /sys/class/dmi/id/board_name /sys/class/dmi/id/bios_version 2>/dev/null
+        echo "=== asusctl ==="
+        asusctl info --show-supported 2>&1 || true
+        echo "=== Kernel Modules ==="
+        cut -d" " -f1 /proc/modules 2>/dev/null | grep -iE "asus|hid_asus" || echo "(none)"
+        echo "=== USB (0b05) ==="
+        lsusb 2>/dev/null | grep -i 0b05 || echo "(none)"
+        echo "=== hidraw (I2C/HID) ==="
+        grep -H HID_NAME /sys/class/hidraw/*/device/uevent 2>/dev/null || echo "(none)"
+        echo "=== sysfs leds & asus-armoury ==="
+        ls -1 /sys/class/leds/asus::kbd_backlight/ 2>/dev/null || echo "(no asus::kbd_backlight)"
+        ls -1 /sys/class/firmware-attributes/asus-armoury/attributes/ 2>/dev/null || echo "(no asus-armoury)"
+        echo "=== asusd logs ==="
+        journalctl -b -u asusd --no-pager
+        '
+        ```
       placeholder: |
-        asusctl v6.3.9
-        Product family: ROG Strix ...
-        Board name: G614PR
+        === OS & Kernel ===
+        PRETTY_NAME="Fedora Linux 45 (Workstation Edition)"
+        7.3.3-300.fc45.x86_64
+        === DMI ===
+        ==> /sys/class/dmi/id/product_family <==
+        ROG Strix G16
+        ...
+        === asusctl ===
+        asusctl v6.5.0
         ...
       render: shell
     validations:
       required: true
 
-  - type: textarea
-    id: lsusb-output
-    attributes:
-      label: 2. USB Device ID (Keyboard / MCU)
-      description: |
-        Please run `lsusb | grep 0b05` in your terminal and paste the output.
-        *(This tells us the Product ID (PID) of your keyboard/lighting controller, e.g., 0b05:19b6).*
-      placeholder: |
-        Bus 001 Device 002: ID 0b05:19b6 ASUSTek Computer, Inc. N-KEY Device
-      render: shell
-    validations:
-      required: false
-
   - type: dropdown
     id: keyboard-type
     attributes:
-      label: 3. Keyboard Lighting Type
-      description: What kind of RGB lighting does your laptop keyboard have?
+      label: 4. Keyboard Lighting Type
+      description: |
+        Choose the physical lighting capability of your keyboard:
+        - **Per-Key RGB:** Each individual key can be set to a different color independently.
+        - **4-Zone RGB:** The keyboard is split into 4 large horizontal blocks/zones.
+        - **1-Zone RGB:** The entire keyboard can only show a single uniform color at a time.
       options:
-        - "Per-Key RGB (Each key can be a different color)"
+        - "Per-Key RGB (Each individual key can be a different color)"
         - "4-Zone RGB (Keyboard is split into 4 color zones)"
-        - "1-Zone RGB (Whole keyboard is a single color)"
-        - "White Backlight Only (No RGB)"
+        - "1-Zone RGB (Whole keyboard is a single uniform color)"
+        - "White / Single-Color Backlight Only (No RGB)"
+        - "No Keyboard Backlight"
         - "Not Sure"
     validations:
       required: true
@@ -57,40 +102,44 @@ body:
   - type: checkboxes
     id: extra-lighting
     attributes:
-      label: 4. Additional Lighting Zones
-      description: Check all the extra lighting features your laptop has physically.
+      label: 5. Additional Lighting Zones
+      description: Check all extra lighting hardware physically present on your device.
       options:
-        - label: "Front Lightbar (Underglow at the front edge)"
+        - label: "Front Lightbar (Underglow at the front edge / wraparound strip)"
         - label: "Lid Logo (Illuminated ROG Logo on the back of the screen)"
         - label: "Rear Glow (LEDs at the rear exhaust vents)"
         - label: "AniMe Matrix (Pixel LED display on the lid)"
-        - label: "Slash Lighting (Diagonal LED strip on the lid - 2024/2025 Zephyrus)"
+        - label: "Slash Lighting (Diagonal LED strip on the lid - 2024+ Zephyrus / ROG)"
 
   - type: textarea
-    id: armoury-crate-backlight
+    id: supported-modes-evidence
     attributes:
-      label: 5. Keyboard Backlight Settings (Armoury Crate)
+      label: 6. Supported Modes / Manual Testing (Windows or Linux)
       description: |
-        If you have access to Windows, open **Armoury Crate** and navigate to the keyboard lighting/RGB settings page, then attach a screenshot showing all available lighting modes and zones.
-        *(This helps us see exactly which Aura modes your device supports.)*
+        Provide **either** of the following if available:
+        - **Windows:** A screenshot or list of available Aura modes and zones from **Armoury Crate**.
+        - **Linux:** Modes tested directly via `/sys/class/leds/asus::kbd_backlight/kbd_rgb_mode`, or a locally tested `/etc/asusd/asusd_user_ledmodes.ron` / `aura_support.ron` entry.
+      placeholder: |
+        Optional, paste Armoury Crate screenshot, kbd_rgb_mode test results, or a working aura_support.ron snippet.
     validations:
       required: false
 
   - type: textarea
     id: keyboard-layout
     attributes:
-      label: 6. Keyboard Layout / Photo
+      label: 7. Keyboard Layout / Photo
       description: |
-        To create the GUI representation in ROG Control Center, we need to know your keyboard layout.
-        Please drag and drop a **clear photo of your laptop's keyboard** here, or provide a link to the official ASUS product page showing the keyboard.
-        *(We need to see if it has a Numpad, the shape of the Enter key, macro keys, etc.)*
+        To map keys accurately in ROG Control Center, drag and drop a **clear photo of your keyboard**, or mention an existing `layout_name` if it matches (e.g., `fa507`, `fa608`, `g634j-per-key`).
+      placeholder: |
+        Drop an image here or note a matching layout_name.
     validations:
       required: false
 
   - type: textarea
     id: additional-context
     attributes:
-      label: Additional Context
-      description: Is there anything currently working or completely broken? (e.g., "Fan curves work, but the keyboard is stuck on red").
+      label: 8. Additional Context
+      description: |
+        Describe what currently works vs. what fails (e.g., "Slash works, keyboard RGB only offers Static", "Fan RPM reports 0", or "Works in Balanced mode, fails in dGPU mode").
     validations:
       required: false
