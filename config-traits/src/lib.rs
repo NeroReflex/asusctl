@@ -378,10 +378,12 @@ mod tests {
         let cfg = Test::new().load();
         assert_eq!(cfg.value, 7);
         // load() must not have replaced the managed symlink with a plain file.
-        assert!(std::fs::symlink_metadata(&link)
-            .unwrap()
-            .file_type()
-            .is_symlink());
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
