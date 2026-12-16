@@ -100,12 +100,12 @@ install-data-rog_gui: target/$(TARGET)/$(BIN_ROG)
 	$(INSTALL_DATA) "./rog-control-center/data/$(BIN_ROG).png" "$(DESTDIR)$(datarootdir)/icons/hicolor/512x512/apps/$(BIN_ROG).png"
 	$(INSTALL_DATA) "./rog-control-center/data/$(APP_ID).metainfo.xml" "$(DESTDIR)$(datarootdir)/metainfo/$(APP_ID).metainfo.xml"
 	cd rog-aura/data/layouts && find . -type f -name "*.ron" -exec $(INSTALL_DATA) "{}" "$(DESTDIR_REALPATH)$(datarootdir)/rog-gui/layouts/{}" \;
-	set -- $$(ls -t target/$(TARGET)/build/$(BIN_ROG)-*/out/translations/*/LC_MESSAGES/$(BIN_ROG).mo 2>/dev/null); \
-	if [ $$# -eq 0 ]; then \
-		echo "no compiled translations found, skipping locale install" >&2; \
-	else \
-		cd "$${1%/*/*/*}" && find . -type f -name "$(BIN_ROG).mo" -exec $(INSTALL_DATA) "{}" "$(DESTDIR_REALPATH)$(datarootdir)/locale/{}" \; ; \
-	fi
+	for po in rog-control-center/translations/*/$(BIN_ROG).po; do \
+		lang="$$(basename "$$(dirname "$$po")")"; \
+		[ "$$lang" = en ] && continue; \
+		dir="$(DESTDIR_REALPATH)$(datarootdir)/locale/$$lang/LC_MESSAGES"; \
+		mkdir -p "$$dir" && msgfmt -o "$$dir/$(BIN_ROG).mo" "$$po" && chmod 0644 "$$dir/$(BIN_ROG).mo" || exit 1; \
+	done
 
 	$(INSTALL_DATA) "./data/icons/asus_notif_yellow.png" "$(DESTDIR)$(datarootdir)/icons/hicolor/512x512/apps/asus_notif_yellow.png"
 	$(INSTALL_DATA) "./data/icons/asus_notif_green.png" "$(DESTDIR)$(datarootdir)/icons/hicolor/512x512/apps/asus_notif_green.png"
