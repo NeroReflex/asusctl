@@ -19,6 +19,7 @@ pub use builtin_modes::*;
 /// Helper for detecting what is available
 pub mod aura_detection;
 pub mod error;
+pub mod firmware_probe;
 pub mod usb;
 
 pub mod keyboard;
