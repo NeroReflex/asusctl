@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 
 use log::{info, warn};
@@ -113,5 +114,64 @@ impl HidRaw {
             })?;
         }
         Ok(())
+    }
+
+    /// Read a feature report with `HIDIOCGFEATURE`. `buf[0]` must hold the
+    /// report ID. On success the report (ID included) is written into `buf`
+    /// and the number of bytes the device returned is given back.
+    ///
+    /// Opens its own read-write handle because the handle kept by `HidRaw`
+    /// is write-only.
+    pub fn get_feature_report(&self, buf: &mut [u8]) -> Result<usize> {
+        let path = || self.devfs_path.to_string_lossy().to_string();
+        // The ioctl size field is 14 bits wide
+        if buf.is_empty() || buf.len() >= 1 << 14 {
+            return Err(PlatformError::IoPath(
+                path(),
+                std::io::Error::from(std::io::ErrorKind::InvalidInput),
+            ));
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.devfs_path)
+            .map_err(|e| PlatformError::IoPath(path(), e))?;
+        // SAFETY: `buf` is a valid, exclusively borrowed buffer whose length is
+        // the one encoded in the request, and `file` stays open for the call.
+        let res = unsafe {
+            libc::ioctl(
+                file.as_raw_fd(),
+                hidiocgfeature(buf.len()),
+                buf.as_mut_ptr(),
+            )
+        };
+        if res < 0 {
+            return Err(PlatformError::IoPath(
+                path(),
+                std::io::Error::last_os_error(),
+            ));
+        }
+        Ok(res as usize)
+    }
+}
+
+/// `HIDIOCGFEATURE(len)` from `linux/hidraw.h`:
+/// `_IOC(_IOC_READ | _IOC_WRITE, 'H', 0x07, len)`.
+const fn hidiocgfeature(len: usize) -> libc::Ioctl {
+    const IOC_WRITE: u64 = 1;
+    const IOC_READ: u64 = 2;
+    (((IOC_READ | IOC_WRITE) << 30) | ((len as u64) << 16) | ((b'H' as u64) << 8) | 0x07)
+        as libc::Ioctl
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hidiocgfeature;
+
+    #[test]
+    fn hidiocgfeature_matches_kernel_encoding() {
+        // HIDIOCGFEATURE(64) as computed by the C macro
+        // Compare as u32: `libc::Ioctl` is a signed c_int on musl
+        assert_eq!(hidiocgfeature(64) as u32, 0xc040_4807);
     }
 }
