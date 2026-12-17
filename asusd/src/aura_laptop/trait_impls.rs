@@ -132,6 +132,13 @@ impl AuraZbus {
     #[zbus(property)]
     async fn set_led_mode(&mut self, num: AuraModeNum) -> Result<(), ZbErr> {
         let mut config = self.0.config.lock().await;
+        // Without this an unsupported mode was stored and reported back as
+        // current while nothing was written to the keyboard
+        if !config.builtins.contains_key(&num) {
+            return Err(ZbErr::NotSupported(format!(
+                "The Aura mode is not supported: {num}"
+            )));
+        }
         config.current_mode = num;
         self.0.write_current_config_mode(&mut config).await?;
         if config.brightness == LedBrightness::Off {
