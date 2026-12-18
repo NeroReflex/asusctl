@@ -208,6 +208,29 @@ impl AuraConfig {
     }
 }
 
+impl AuraConfig {
+    /// Re-read the config file, keeping the runtime-only fields.
+    ///
+    /// `read()` replaces the whole config with the file contents, but
+    /// `support_data` and `led_type` aren't stored in the file. Keep the ones
+    /// found at start-up instead of falling back to their defaults.
+    pub fn reload_from_disk(&mut self) {
+        let mut from_file = self.clone();
+        from_file.read();
+        self.replace_keeping_runtime_fields(from_file);
+    }
+
+    /// Take everything from `from_file` except `support_data` and `led_type`,
+    /// which only exist at runtime.
+    fn replace_keeping_runtime_fields(&mut self, from_file: Self) {
+        let support_data = std::mem::take(&mut self.support_data);
+        let led_type = self.led_type;
+        *self = from_file;
+        self.support_data = support_data;
+        self.led_type = led_type;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::{Mutex, MutexGuard};
@@ -218,6 +241,46 @@ mod tests {
     };
 
     use super::AuraConfig;
+
+    #[test]
+    fn reload_keeps_runtime_fields() {
+        use rog_aura::AuraDeviceType;
+        use rog_aura::aura_detection::LedSupportData;
+
+        let mut config = AuraConfig {
+            led_type: AuraDeviceType::LaptopKeyboardTuf,
+            support_data: LedSupportData {
+                device_name: "TEST".to_owned(),
+                basic_modes: vec![
+                    AuraModeNum::Static,
+                    AuraModeNum::Breathe,
+                ],
+                basic_zones: vec![AuraZone::Key1],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // A round trip through RON is what read() parses: the runtime fields are gone.
+        let mut from_file: AuraConfig = ron::from_str(&ron::to_string(&config).unwrap()).unwrap();
+        assert!(from_file.support_data.basic_modes.is_empty());
+        assert_eq!(from_file.led_type, AuraDeviceType::LaptopKeyboard2021);
+
+        // File-backed fields come from the file; runtime fields are kept.
+        from_file.current_mode = AuraModeNum::Breathe;
+        config.replace_keeping_runtime_fields(from_file);
+        assert_eq!(config.current_mode, AuraModeNum::Breathe);
+        assert_eq!(config.led_type, AuraDeviceType::LaptopKeyboardTuf);
+        assert_eq!(config.support_data.device_name, "TEST");
+        assert_eq!(
+            config.support_data.basic_modes,
+            vec![
+                AuraModeNum::Static,
+                AuraModeNum::Breathe
+            ]
+        );
+        assert_eq!(config.support_data.basic_zones, vec![AuraZone::Key1]);
+    }
 
     // Global mutex to serialize tests that rely on process-wide environment
     // variables

@@ -41,7 +41,7 @@ impl Aura {
         } else {
             config.brightness.into()
         };
-        config.read();
+        config.reload_from_disk();
         config.brightness = bright.into();
         config.write();
         Ok(())
