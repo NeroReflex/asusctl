@@ -120,6 +120,16 @@ impl LedSupportFile {
         }
     }
 
+    /// Combine the default entries with the user's. `match_device` checks the
+    /// sorted list from the end, so a user entry placed after a default entry
+    /// of the same name is the one that matches.
+    fn merge(mut defaults: Self, mut user: Self) -> Self {
+        defaults.0.append(&mut user.0);
+        // Stable sort: entries with the same name keep default-then-user order
+        defaults.0.sort_by(|a, b| a.device_name.cmp(&b.device_name));
+        defaults
+    }
+
     /// Load `LedSupportFile` from the `aura_support.ron` file at
     /// `/usr/share/asusd/aura_support.ron` and append with data from
     /// `/etc/asusd/asusd_user_ledmodes.ron` if that file is available.
@@ -127,14 +137,14 @@ impl LedSupportFile {
     /// Returns `None` if neither file exists or does not parse correctly.
     pub fn load_from_support_db() -> Option<Self> {
         let mut loaded = false;
-        let mut data = LedSupportFile::default();
-        // Load user configs first so they are first to be checked
+        let mut defaults = LedSupportFile::default();
+        let mut user = LedSupportFile::default();
         if let Ok(file) = std::fs::read_to_string(ASUS_LED_MODE_USER_CONF) {
             if file.is_empty() {
                 warn!("{} is empty", ASUS_LED_MODE_USER_CONF);
             } else {
-                if let Ok(mut tmp) = ron::from_str::<LedSupportFile>(&file) {
-                    data.0.append(&mut tmp.0);
+                if let Ok(tmp) = ron::from_str::<LedSupportFile>(&file) {
+                    user = tmp;
                 }
                 info!(
                     "Loaded user-defined LED support data from {}",
@@ -142,14 +152,14 @@ impl LedSupportFile {
                 );
             }
         }
-        // Load and append the default LED support data
+        // Load the default LED support data
         if let Ok(file) = std::fs::read_to_string(ASUS_LED_MODE_CONF) {
             if file.is_empty() {
                 warn!("{} is empty", ASUS_LED_MODE_CONF);
             } else {
                 match ron::from_str::<LedSupportFile>(&file) {
-                    Ok(mut tmp) => {
-                        data.0.append(&mut tmp.0);
+                    Ok(tmp) => {
+                        defaults = tmp;
                         loaded = true;
                         info!(
                             "Loaded default LED support data from {}",
@@ -162,10 +172,8 @@ impl LedSupportFile {
                 }
             }
         }
-        data.0.sort_by(|a, b| a.device_name.cmp(&b.device_name));
-
         if loaded {
-            return Some(data);
+            return Some(Self::merge(defaults, user));
         }
 
         // If the system-wide files were not found (typical in CI or
@@ -177,11 +185,9 @@ impl LedSupportFile {
         // runtime `CARGO_MANIFEST_DIR` or CI environment differences.
         let bundled_buf = include_str!("../data/aura_support.ron");
         if !bundled_buf.is_empty() {
-            if let Ok(tmp) = ron::from_str::<LedSupportFile>(bundled_buf) {
-                data.0.append(&mut tmp.0.clone());
-                data.0.sort_by(|a, b| a.device_name.cmp(&b.device_name));
+            if let Ok(bundled) = ron::from_str::<LedSupportFile>(bundled_buf) {
                 info!("Loaded bundled LED support data (embedded)");
-                return Some(data);
+                return Some(Self::merge(bundled, user));
             } else {
                 warn!("Could not parse embedded bundled data file");
             }
@@ -291,5 +297,41 @@ mod tests {
         //     "RON: {}",
         //     ron::ser::to_string_pretty(&tmp, my_config).unwrap()
         // );
+    }
+
+    #[test]
+    fn user_entry_overrides_default_with_same_name() {
+        let entry = |modes: Vec<AuraModeNum>| LedSupportData {
+            device_name: "G814FP".into(),
+            basic_modes: modes,
+            ..Default::default()
+        };
+        let defaults = LedSupportFile(vec![
+            LedSupportData {
+                device_name: "G814".into(),
+                ..Default::default()
+            },
+            entry(vec![AuraModeNum::Static]),
+            LedSupportData {
+                device_name: "G814J".into(),
+                ..Default::default()
+            },
+        ]);
+        let user = LedSupportFile(vec![entry(
+            vec![
+                AuraModeNum::Static,
+                AuraModeNum::Rain,
+            ],
+        )]);
+        let merged = LedSupportFile::merge(defaults, user);
+        assert_eq!(
+            merged.match_device("G814FP", "").basic_modes,
+            vec![
+                AuraModeNum::Static,
+                AuraModeNum::Rain
+            ]
+        );
+        // Other models still match their own entries
+        assert_eq!(merged.match_device("G814JIR", "").device_name, "G814J");
     }
 }
