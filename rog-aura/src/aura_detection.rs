@@ -143,13 +143,18 @@ impl LedSupportFile {
             if file.is_empty() {
                 warn!("{} is empty", ASUS_LED_MODE_USER_CONF);
             } else {
-                if let Ok(tmp) = ron::from_str::<LedSupportFile>(&file) {
-                    user = tmp;
+                match ron::from_str::<LedSupportFile>(&file) {
+                    Ok(tmp) => {
+                        user = tmp;
+                        info!(
+                            "Loaded user-defined LED support data from {}",
+                            ASUS_LED_MODE_USER_CONF
+                        );
+                    }
+                    Err(e) => {
+                        error!("Could not deserialise {}: {}", ASUS_LED_MODE_USER_CONF, e);
+                    }
                 }
-                info!(
-                    "Loaded user-defined LED support data from {}",
-                    ASUS_LED_MODE_USER_CONF
-                );
             }
         }
         // Load the default LED support data
