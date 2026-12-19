@@ -1,3 +1,5 @@
+pub mod dgpu_render;
+pub mod dgpu_conf;
 pub mod setup_anime;
 pub mod setup_aura;
 pub mod setup_fans;

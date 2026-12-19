@@ -14,8 +14,9 @@ export global GPUPageData {
     in-out property <bool> xgm_led_enabled: false; // current LED state
     callback cb_set_xgm_led_enabled(bool);
 
-    in-out property <bool> disable_nvidia_powerd_on_battery: true;
-    callback cb_disable_nvidia_powerd_on_battery(bool);
+    in-out property <bool> dgpu_render_available: false; // true when a separate dGPU render node exists
+    in-out property <bool> dgpu_render_enabled: false;
+    callback cb_set_dgpu_render(bool);
 
     in-out property <int> apu_mem_index: -1; // -1 when apu_mem is not available
     in-out property <[string]> apu_mem_choices: []; // available choices, in display order
@@ -25,10 +26,6 @@ export global GPUPageData {
 
 export component PageGPU inherits Rectangle {
     clip: true;
-
-    property <[string]> modes_all: [@tr("Integrated"), @tr("Hybrid"), @tr("Ultimate")];
-    property <[string]> modes_dgpu: [@tr("Integrated"), @tr("Hybrid")];
-    property <[string]> modes_mux: [@tr("Hybrid"), @tr("Ultimate")];
 
     ScrollView {
         VerticalLayout {
@@ -54,7 +51,7 @@ export component PageGPU inherits Rectangle {
                 padding-left: 10px;
                 Text {
                     font-size: 16px;
-                    text: @tr("This device has no switchable GPU.");
+                    text: @tr("No switchable GPU found (is system76-power running?).");
                 }
             }
 
@@ -66,7 +63,7 @@ export component PageGPU inherits Rectangle {
                     height: 32px;
                     Text {
                         font-size: 16px;
-                        text: @tr("Note: Changes take effect after a reboot. The dropdown always shows the current mode.");
+                        text: @tr("Note: Changes take effect after a reboot. The dropdown always shows the configured mode.");
                     }
                 }
             }
@@ -74,9 +71,7 @@ export component PageGPU inherits Rectangle {
             if GPUPageData.gpu_switchable: HorizontalLayout {
                 SystemDropdown {
                     text: @tr("GPU mode");
-                    model: GPUPageData.gpu_modes.length == 3 ? root.modes_all : (
-                        GPUPageData.gpu_modes.length == 2 && GPUPageData.gpu_modes[0] == "Integrated" ? root.modes_dgpu : root.modes_mux
-                    );
+                    model: GPUPageData.gpu_modes;
                     current_index <=> GPUPageData.gpu_mode_index;
                     current_value: self.model[self.current_index];
                     enabled <=> GPUPageData.gpu_dropdown_enabled;
@@ -123,15 +118,14 @@ export component PageGPU inherits Rectangle {
                 }
             }
 
-            // Disable nvidia-powerd on battery toggle
-            HorizontalLayout {
+            if GPUPageData.dgpu_render_available: HorizontalLayout {
                 padding-right: 10px;
                 padding-left: 10px;
                 SystemToggle {
-                    text: @tr("Disable nvidia-powerd on battery");
-                    checked <=> GPUPageData.disable_nvidia_powerd_on_battery;
+                    text: @tr("DisplayPort dGPU mode");
+                    checked <=> GPUPageData.dgpu_render_enabled;
                     toggled(checked) => {
-                        GPUPageData.cb_disable_nvidia_powerd_on_battery(checked);
+                        GPUPageData.cb_set_dgpu_render(checked);
                     }
                 }
             }

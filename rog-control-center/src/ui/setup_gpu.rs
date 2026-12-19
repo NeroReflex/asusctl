@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use log::{error, info};
 use rog_dbus::asus_armoury::AsusArmouryProxy;
-use rog_dbus::zbus_platform::PlatformProxy;
+use rog_dbus::zbus_system76_power::System76PowerProxy;
 use rog_dbus::zbus_xgm_led::XgmLedProxy;
 use rog_platform::asus_armoury::FirmwareAttribute;
 use slint::{ComponentHandle, SharedString, Weak};
@@ -11,114 +11,111 @@ use super::show_toast;
 use crate::zbus_proxies::find_iface_async;
 use crate::{GPUPageData, MainWindow};
 
-/// A selectable GPU mode, independent of which sysfs attributes back it.
+/// A selectable GPU mode. These map 1:1 onto the strings understood by
+/// `system76-power graphics <mode>`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum GpuMode {
-    Integrated, // dGPU powered off
-    Hybrid,     // iGPU + dGPU (Optimus)
-    Ultimate,   // dGPU drives the displays directly (MUX)
+    Integrated, // iGPU only, dGPU powered off
+    Hybrid,     // iGPU drives the displays, dGPU available for offload
+    Compute,    // iGPU drives the displays, dGPU reserved for CUDA/VM work
+    Nvidia,     // dGPU only
 }
 
 impl GpuMode {
+    /// All modes, in display order.
+    const ALL: [GpuMode; 4] = [
+        GpuMode::Integrated,
+        GpuMode::Hybrid,
+        GpuMode::Compute,
+        GpuMode::Nvidia,
+    ];
+
     fn label(self) -> &'static str {
         match self {
             GpuMode::Integrated => "Integrated",
             GpuMode::Hybrid => "Hybrid",
-            GpuMode::Ultimate => "Ultimate",
+            GpuMode::Compute => "Compute",
+            GpuMode::Nvidia => "NVIDIA",
+        }
+    }
+
+    /// The mode string used by system76-power.
+    fn as_s76(self) -> &'static str {
+        match self {
+            GpuMode::Integrated => "integrated",
+            GpuMode::Hybrid => "hybrid",
+            GpuMode::Compute => "compute",
+            GpuMode::Nvidia => "nvidia",
+        }
+    }
+
+    fn from_s76(s: &str) -> Option<Self> {
+        match s.trim() {
+            "integrated" => Some(GpuMode::Integrated),
+            "hybrid" => Some(GpuMode::Hybrid),
+            "compute" => Some(GpuMode::Compute),
+            "nvidia" => Some(GpuMode::Nvidia),
+            _ => None,
         }
     }
 }
 
-/// GPU switching capabilities exposed by asusd, plus the proxies to drive them.
+/// GPU switching through the `system76-power` daemon (`com.system76.PowerDaemon`).
 ///
-/// `gpu_mux_mode` and `dgpu_disable` are independent firmware attributes: a
-/// laptop may expose either, both, or neither. The available modes and whether
-/// the control is shown at all are derived from which proxies are present.
+/// This replaces the ASUS firmware path (`dgpu_disable` / `gpu_mux_mode`),
+/// which does not work well on Pop!_OS.
 struct GpuCaps {
-    dgpu: Option<AsusArmouryProxy<'static>>,
-    mux: Option<AsusArmouryProxy<'static>>,
+    s76: System76PowerProxy<'static>,
 }
 
 impl GpuCaps {
-    /// Collect the dgpu_disable / gpu_mux_mode proxies from asusd.
-    async fn discover() -> Result<Self, Box<dyn std::error::Error>> {
-        let attrs = find_iface_async::<AsusArmouryProxy>("xyz.ljones.AsusArmoury").await?;
-        let mut caps = GpuCaps {
-            dgpu: None,
-            mux: None,
-        };
-        for attr in attrs {
-            match attr.name().await {
-                Ok(FirmwareAttribute::DgpuDisable) => caps.dgpu = Some(attr),
-                Ok(FirmwareAttribute::GpuMuxMode) => caps.mux = Some(attr),
-                Ok(_) => {}
-                Err(e) => error!("setup_gpu_page: failed to read attribute name: {e:?}"),
+    /// Connect to system76-power. Returns `None` if the daemon is missing or
+    /// reports that this machine has no switchable GPU.
+    async fn discover() -> Option<Self> {
+        let conn = zbus::Connection::system()
+            .await
+            .map_err(|e| error!("setup_gpu: failed to connect to system bus: {e:?}"))
+            .ok()?;
+        let s76 = System76PowerProxy::builder(&conn)
+            .build()
+            .await
+            .map_err(|e| error!("setup_gpu: failed to build system76-power proxy: {e:?}"))
+            .ok()?;
+        match s76.get_switchable().await {
+            Ok(true) => Some(GpuCaps { s76 }),
+            Ok(false) => {
+                info!("setup_gpu: system76-power reports no switchable GPU");
+                None
+            }
+            Err(e) => {
+                error!("setup_gpu: system76-power not reachable (is it running?): {e:?}");
+                None
             }
         }
-        Ok(caps)
     }
 
-    /// Whether any GPU switching is possible on this hardware.
-    fn switchable(&self) -> bool {
-        self.dgpu.is_some() || self.mux.is_some()
-    }
-
-    /// Modes this hardware supports, in display order.
+    /// Modes offered in the dropdown, in display order.
     fn modes(&self) -> Vec<GpuMode> {
-        let mut modes = Vec::new();
-        if self.dgpu.is_some() {
-            modes.push(GpuMode::Integrated);
-        }
-        if self.switchable() {
-            modes.push(GpuMode::Hybrid);
-        }
-        if self.mux.is_some() {
-            modes.push(GpuMode::Ultimate);
-        }
-        modes
+        GpuMode::ALL.to_vec()
     }
 
-    /// Read the current hardware state and map it to a mode.
+    /// Read the configured mode from system76-power.
     async fn current_mode(&self) -> GpuMode {
-        // Absent attributes report their inactive default so they never win below;
-        // a read error is logged and falls back to the same default.
-        let mux = match &self.mux {
-            Some(a) => a.current_value().await.unwrap_or_else(|e| {
-                error!("setup_gpu: failed to read gpu_mux_mode: {e:?}");
-                1
+        match self.s76.get_graphics().await {
+            Ok(s) => GpuMode::from_s76(&s).unwrap_or_else(|| {
+                error!("setup_gpu: unknown graphics mode from system76-power: {s:?}");
+                GpuMode::Hybrid
             }),
-            None => 1,
-        };
-        let dgpu = match &self.dgpu {
-            Some(a) => a.current_value().await.unwrap_or_else(|e| {
-                error!("setup_gpu: failed to read dgpu_disable: {e:?}");
-                0
-            }),
-            None => 0,
-        };
-        if mux == 0 {
-            GpuMode::Ultimate
-        } else if dgpu == 1 {
-            GpuMode::Integrated
-        } else {
-            GpuMode::Hybrid
+            Err(e) => {
+                error!("setup_gpu: failed to read graphics mode: {e:?}");
+                GpuMode::Hybrid
+            }
         }
     }
 
-    /// Apply a target mode, writing only the attributes that exist.
+    /// Ask system76-power to switch to `mode`.
     async fn apply(&self, mode: GpuMode) -> zbus::Result<()> {
-        let (dgpu_val, mux_val) = match mode {
-            GpuMode::Integrated => (1, 1),
-            GpuMode::Hybrid => (0, 1),
-            GpuMode::Ultimate => (0, 0),
-        };
-        if let Some(attr) = &self.dgpu {
-            attr.set_current_value(dgpu_val).await?;
-        }
-        if let Some(attr) = &self.mux {
-            attr.set_current_value(mux_val).await?;
-        }
-        Ok(())
+        self.s76.set_graphics(mode.as_s76()).await
     }
 }
 
@@ -138,8 +135,9 @@ fn set_dropdown_enabled(handle: &Weak<MainWindow>, enabled: bool) {
 /// Disable the dropdown, apply `mode`, toast the result, then refresh + re-enable.
 fn set_gpu_mode(caps: Arc<GpuCaps>, handle: Weak<MainWindow>, mode: GpuMode) {
     // Called from the slint callback on the event-loop thread, so disable the
-    // dropdown synchronously here — a second selection can't slip in before the
-    // write is queued.
+    // dropdown synchronously here: a second selection can't slip in while
+    // system76-power is still rebuilding its configuration (this can take a
+    // while, it may regenerate the initramfs).
     if let Some(h) = handle.upgrade() {
         h.global::<GPUPageData>().set_gpu_dropdown_enabled(false);
     }
@@ -147,13 +145,16 @@ fn set_gpu_mode(caps: Arc<GpuCaps>, handle: Weak<MainWindow>, mode: GpuMode) {
     tokio::spawn(async move {
         let result = caps.apply(mode).await;
         show_toast(
-            SharedString::from("GPU mode change scheduled — reboot required for changes to apply."),
+            SharedString::from(format!(
+                "GPU mode set to {} — reboot required for changes to apply.",
+                mode.label()
+            )),
             SharedString::from("Failed to set GPU mode"),
             handle.clone(),
             result,
         );
 
-        // Reflect the (possibly unchanged) hardware state back into the dropdown.
+        // Reflect the (possibly unchanged) configured state back into the dropdown.
         let new_index = index_of(&caps.modes(), caps.current_mode().await);
         handle
             .upgrade_in_event_loop(move |h| {
@@ -203,39 +204,34 @@ pub fn setup_gpu_page(ui: &MainWindow) {
     let handle = ui.as_weak();
 
     tokio::spawn(async move {
-        let caps = match GpuCaps::discover().await {
-            Ok(caps) => Arc::new(caps),
-            Err(e) => {
-                error!("setup_gpu_page: failed to get AsusArmoury proxies: {e:?}");
-                return;
+        // --- GPU mode (system76-power) ---
+        if let Some(caps) = GpuCaps::discover().await {
+            let caps = Arc::new(caps);
+            let modes = caps.modes();
+            let current_index = index_of(&modes, caps.current_mode().await);
+            let choices: Vec<SharedString> = modes
+                .iter()
+                .map(|m| SharedString::from(m.label()))
+                .collect();
+
+            let caps_cb = caps.clone();
+            let handle_cb = handle.clone();
+            if let Err(e) = handle.upgrade_in_event_loop(move |handle| {
+                let global = handle.global::<GPUPageData>();
+                global.set_gpu_modes(choices.as_slice().into());
+                global.set_gpu_switchable(true);
+                global.set_gpu_dropdown_enabled(true);
+                global.set_gpu_mode_index(current_index);
+
+                global.on_cb_set_gpu_mode(move |index| {
+                    let Some(mode) = modes.get(index as usize).copied() else {
+                        return;
+                    };
+                    set_gpu_mode(caps_cb.clone(), handle_cb.clone(), mode);
+                });
+            }) {
+                error!("setup_gpu_page: upgrade_in_event_loop: {e:?}");
             }
-        };
-
-        let modes = caps.modes();
-        let switchable = caps.switchable();
-        let current_index = index_of(&modes, caps.current_mode().await);
-        let choices: Vec<SharedString> = modes
-            .iter()
-            .map(|m| SharedString::from(m.label()))
-            .collect();
-
-        let caps_cb = caps.clone();
-        let handle_cb = handle.clone();
-        if let Err(e) = handle.upgrade_in_event_loop(move |handle| {
-            let global = handle.global::<GPUPageData>();
-            global.set_gpu_modes(choices.as_slice().into());
-            global.set_gpu_switchable(switchable);
-            global.set_gpu_dropdown_enabled(switchable);
-            global.set_gpu_mode_index(current_index);
-
-            global.on_cb_set_gpu_mode(move |index| {
-                let Some(mode) = modes.get(index as usize).copied() else {
-                    return;
-                };
-                set_gpu_mode(caps_cb.clone(), handle_cb.clone(), mode);
-            });
-        }) {
-            error!("setup_gpu_page: upgrade_in_event_loop: {e:?}");
         }
 
         // --- APU mem ---
@@ -349,76 +345,5 @@ pub fn setup_gpu_page(ui: &MainWindow) {
                 }
             });
         }
-
-        // --- Disable nvidia-powerd on battery ---
-        let platform_proxy = match zbus::Connection::system().await {
-            Ok(conn) => match PlatformProxy::builder(&conn).build().await {
-                Ok(p) => p,
-                Err(e) => {
-                    error!("setup_gpu: failed to create PlatformProxy: {e:?}");
-                    return;
-                }
-            },
-            Err(e) => {
-                error!("setup_gpu: failed to connect to system bus: {e:?}");
-                return;
-            }
-        };
-
-        // Read initial value
-        let initial = platform_proxy
-            .disable_nvidia_powerd_on_battery()
-            .await
-            .unwrap_or(true);
-        handle
-            .upgrade_in_event_loop(move |h| {
-                h.global::<GPUPageData>()
-                    .set_disable_nvidia_powerd_on_battery(initial);
-            })
-            .ok();
-
-        // Wire callback
-        let proxy_cb = platform_proxy.clone();
-        let handle_cb = handle.clone();
-        handle
-            .upgrade_in_event_loop(move |h| {
-                h.global::<GPUPageData>()
-                    .on_cb_disable_nvidia_powerd_on_battery(move |value| {
-                        let p = proxy_cb.clone();
-                        let w = handle_cb.clone();
-                        tokio::spawn(async move {
-                            let res = p.set_disable_nvidia_powerd_on_battery(value).await;
-                            show_toast(
-                                SharedString::from("Updated nvidia-powerd on-battery setting"),
-                                SharedString::from(
-                                    "Failed to update nvidia-powerd on-battery setting",
-                                ),
-                                w,
-                                res,
-                            );
-                        });
-                    });
-            })
-            .ok();
-
-        // Listen for external changes
-        let proxy_stream = platform_proxy.clone();
-        let handle_stream = handle.clone();
-        tokio::spawn(async move {
-            use futures_util::StreamExt;
-            let mut stream = proxy_stream
-                .receive_disable_nvidia_powerd_on_battery_changed()
-                .await;
-            while let Some(e) = stream.next().await {
-                if let Ok(value) = e.get().await {
-                    handle_stream
-                        .upgrade_in_event_loop(move |h| {
-                            h.global::<GPUPageData>()
-                                .set_disable_nvidia_powerd_on_battery(value);
-                        })
-                        .ok();
-                }
-            }
-        });
     });
 }
