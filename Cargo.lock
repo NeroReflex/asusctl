@@ -4786,6 +4786,7 @@ version = "6.5.0"
 dependencies = [
  "concat-idents",
  "inotify",
+ "libc",
  "log",
  "nvml-wrapper",
  "rusb",

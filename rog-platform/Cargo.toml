@@ -9,6 +9,7 @@ homepage.workspace = true
 edition.workspace = true
 
 [dependencies]
+libc.workspace = true
 log.workspace = true
 serde.workspace = true
 zbus.workspace = true

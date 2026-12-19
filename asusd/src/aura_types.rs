@@ -6,6 +6,9 @@ use rog_anime::AnimeType;
 use rog_anime::error::AnimeError;
 use rog_anime::usb::get_anime_type;
 use rog_aura::AuraDeviceType;
+use rog_aura::firmware_probe::{
+    AURA_REPORT_ID, FirmwareAuraInfo, PROBE_PRIMERS, PROBE_QUERY, PROBE_REPLY_LEN,
+};
 use rog_platform::hid_raw::HidRaw;
 use rog_platform::keyboard_led::KeyboardBacklight;
 use rog_platform::usb_raw::USBRaw;
@@ -197,8 +200,14 @@ impl DeviceHandle {
                 Some(Arc::new(Mutex::new(k)))
             });
 
+        // Only 2021+ N-KEY keyboards are known to answer the capability query
+        let firmware = match (&device, aura_type) {
+            (Some(hid), AuraDeviceType::LaptopKeyboard2021) => probe_firmware(&*hid.lock().await),
+            _ => None,
+        };
+
         // Load saved mode, colours, brightness, power from disk; apply on reload
-        let mut config = AuraConfig::load_and_update_config(prod_id);
+        let mut config = AuraConfig::load_and_update_config(prod_id, firmware.as_ref());
         config.led_type = aura_type;
         let aura = Aura {
             hid: device,
@@ -208,4 +217,46 @@ impl DeviceHandle {
         aura.do_initialization().await?;
         Ok(Self::Aura(aura))
     }
+}
+
+/// Ask the keyboard firmware for its backlight type. Any failure means
+/// "unknown", and the `aura_support.ron` entry is then used as-is.
+fn probe_firmware(hid: &HidRaw) -> Option<FirmwareAuraInfo> {
+    let pad = |msg: &[u8]| {
+        let mut buf = [0u8; PROBE_REPLY_LEN];
+        buf[..msg.len()].copy_from_slice(msg);
+        buf
+    };
+    for msg in PROBE_PRIMERS
+        .iter()
+        .copied()
+        .chain([PROBE_QUERY.as_slice()])
+    {
+        if let Err(e) = hid.write_bytes(&pad(msg)) {
+            debug!("Aura firmware probe write failed: {e:?}");
+            return None;
+        }
+    }
+    let mut reply = [0u8; PROBE_REPLY_LEN];
+    reply[0] = AURA_REPORT_ID;
+    let len = match hid.get_feature_report(&mut reply) {
+        Ok(len) => len.min(reply.len()),
+        Err(e) => {
+            debug!("Aura firmware probe read failed: {e:?}");
+            return None;
+        }
+    };
+    // Parse only what the device sent, so a short reply is rejected
+    let info = FirmwareAuraInfo::parse(&reply[..len]);
+    match &info {
+        Some(i) => info!(
+            "Aura firmware probe: backlight={:?} type=0x{:02x} year=0x{:02x} logo={} lightbar={}",
+            i.backlight, i.type_byte, i.year, i.has_logo, i.has_lightbar
+        ),
+        None => debug!(
+            "Aura firmware probe: no usable reply {:02x?}",
+            &reply[..len]
+        ),
+    }
+    info
 }

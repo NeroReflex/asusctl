@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use config_traits::{StdConfig, StdConfigLoad};
 use log::{debug, info, warn};
 use rog_aura::aura_detection::LedSupportData;
+use rog_aura::firmware_probe::FirmwareAuraInfo;
 use rog_aura::keyboard::LaptopAuraPower;
 use rog_aura::{
     AuraDeviceType, AuraEffect, AuraModeNum, AuraZone, Direction, GRADIENT, LedBrightness, Speed,
@@ -55,13 +56,29 @@ impl StdConfigLoad for AuraConfig {}
 impl AuraConfig {
     /// Detect the keyboard type and load from default DB if data available
     pub fn new(prod_id: &str) -> Self {
+        Self::new_with_firmware(prod_id, None)
+    }
+
+    /// As `new`, but matches the DB entry to the keyboard the firmware reports
+    /// (see `rog_aura::firmware_probe`).
+    pub fn new_with_firmware(prod_id: &str, firmware: Option<&FirmwareAuraInfo>) -> Self {
         info!("Setting up AuraConfig for {prod_id:?}");
         // create a default config here
         let device_type = AuraDeviceType::from(prod_id);
         if device_type == AuraDeviceType::Unknown {
             warn!("idProduct:{prod_id:?} is unknown");
         }
-        let support_data = LedSupportData::get_data(prod_id);
+        let mut support_data = LedSupportData::get_data(prod_id);
+        if let Some(info) = firmware {
+            let changes = support_data.match_firmware(info);
+            if !changes.is_empty() {
+                info!(
+                    "Keyboard firmware reports a {:?} backlight, removed modes: {:?}, added \
+                     modes: {:?}",
+                    info.backlight, changes.removed, changes.added
+                );
+            }
+        }
         let enabled = LaptopAuraPower::new(device_type, &support_data);
         let mut config = AuraConfig {
             led_type: device_type,
@@ -159,9 +176,12 @@ impl AuraConfig {
 
     /// Reload the config from disk then verify and update it if required.
     /// Always rewrites the file to disk.
-    pub fn load_and_update_config(prod_id: &str) -> AuraConfig {
+    pub fn load_and_update_config(
+        prod_id: &str,
+        firmware: Option<&FirmwareAuraInfo>,
+    ) -> AuraConfig {
         // New loads data from the DB also
-        let mut config_init = AuraConfig::new(prod_id);
+        let mut config_init = AuraConfig::new_with_firmware(prod_id, firmware);
         let mut config_loaded = config_init.clone().load();
         // update the initialised data with what we loaded from disk
         for (mode, effect) in &mut config_init.builtins {
@@ -187,15 +207,35 @@ impl AuraConfig {
         }
         config_loaded.enabled = config_init.enabled;
 
+        // A saved mode can drop out of the supported list. Fall back so the
+        // keyboard isn't left on a mode nothing will write.
+        if !config_loaded.builtins.is_empty()
+            && !config_loaded
+                .builtins
+                .contains_key(&config_loaded.current_mode)
+        {
+            let fallback = config_loaded
+                .support_data
+                .basic_modes
+                .first()
+                .copied()
+                .unwrap_or_default();
+            warn!(
+                "Saved mode {} is not supported by this keyboard, using {fallback}",
+                config_loaded.current_mode
+            );
+            config_loaded.current_mode = fallback;
+        }
+
         if let (Some(mut multizone_init), Some(multizone_loaded)) =
             (config_init.multizone, config_loaded.multizone.as_mut())
         {
-            let data = LedSupportData::get_data(prod_id);
+            let supported = &config_loaded.support_data.basic_modes;
             for (mode, mode_effects) in multizone_init.iter_mut() {
                 if let Some(loaded) = multizone_loaded.get(mode) {
                     *mode_effects = loaded
                         .iter()
-                        .filter(|m| data.basic_modes.contains(&m.mode))
+                        .filter(|m| supported.contains(&m.mode))
                         .cloned()
                         .collect();
                 }
@@ -439,6 +479,33 @@ mod tests {
                 sleep: true,
                 shutdown: true
             }
+        );
+    }
+
+    #[test]
+    fn firmware_probe_trims_g614jir_4zone() {
+        let _guard = test_lock();
+        unsafe { std::env::set_var("BOARD_NAME", "G614JIR") };
+        // Capability reply from a 4-zone G614JIR: type 0x02 at byte 9
+        let mut reply = [0u8; 18];
+        reply[..10].copy_from_slice(&[
+            0x5d, 0x05, 0x20, 0x31, 0x00, 0x20, 0x03, 0x01, 0x00, 0x02,
+        ]);
+        let info = rog_aura::firmware_probe::FirmwareAuraInfo::parse(&reply).unwrap();
+
+        let full = AuraConfig::new("19b6");
+        assert!(full.builtins.contains_key(&AuraModeNum::Rain));
+
+        let trimmed = AuraConfig::new_with_firmware("19b6", Some(&info));
+        assert_eq!(
+            trimmed.builtins.keys().copied().collect::<Vec<_>>(),
+            vec![
+                AuraModeNum::Static,
+                AuraModeNum::Breathe,
+                AuraModeNum::RainbowCycle,
+                AuraModeNum::RainbowWave,
+                AuraModeNum::Pulse,
+            ]
         );
     }
 }
