@@ -7,7 +7,7 @@ use rog_dbus::zbus_xgm_led::XgmLedProxy;
 use rog_platform::asus_armoury::FirmwareAttribute;
 use slint::{ComponentHandle, SharedString, Weak};
 
-use super::show_toast;
+use super::{dgpu_conf, dgpu_render, show_toast};
 use crate::zbus_proxies::find_iface_async;
 use crate::{GPUPageData, MainWindow};
 
@@ -202,6 +202,55 @@ fn apu_mem_val_to_label(value: i32) -> SharedString {
 // Populate GPU page choices and wire the `cb_set_gpu_mode` callback
 pub fn setup_gpu_page(ui: &MainWindow) {
     let handle = ui.as_weak();
+
+    // --- COSMIC dGPU render device toggle (~/.config/environment.d/cosmic-gpu.conf) ---
+    let nodes = dgpu_render::list_render_nodes();
+    if let (Some(node), Some(conf_path)) = (
+        dgpu_render::find_dgpu(&nodes).cloned(),
+        dgpu_conf::config_path(),
+    ) {
+        let enabled = dgpu_conf::is_enabled(&conf_path, &node);
+        let handle_dgpu = handle.clone();
+        if let Err(e) = handle.upgrade_in_event_loop(move |h| {
+            let gpu = h.global::<GPUPageData>();
+            gpu.set_dgpu_render_available(true);
+            gpu.set_dgpu_render_enabled(enabled);
+
+            let conf_path_cb = conf_path.clone();
+            let node_cb = node.clone();
+            let handle_cb = handle_dgpu.clone();
+            gpu.on_cb_set_dgpu_render(move |checked| {
+                let res = if checked {
+                    dgpu_conf::enable(&conf_path_cb, &node_cb)
+                } else {
+                    dgpu_conf::disable(&conf_path_cb)
+                };
+                let (ok_msg, err_msg) = if checked {
+                    (
+                        "COSMIC dGPU render enabled — log out and back in to apply.",
+                        "Failed to enable COSMIC dGPU render",
+                    )
+                } else {
+                    (
+                        "COSMIC dGPU render disabled — log out and back in to apply.",
+                        "Failed to disable COSMIC dGPU render",
+                    )
+                };
+                show_toast(
+                    SharedString::from(ok_msg),
+                    SharedString::from(err_msg),
+                    handle_cb.clone(),
+                    res.map_err(|e| zbus::Error::Failure(e.to_string())),
+                );
+                let actual = dgpu_conf::is_enabled(&conf_path_cb, &node_cb);
+                let _ = handle_cb.upgrade_in_event_loop(move |h| {
+                    h.global::<GPUPageData>().set_dgpu_render_enabled(actual);
+                });
+            });
+        }) {
+            error!("setup_gpu_page: failed to wire dGPU render toggle: {e:?}");
+        }
+    }
 
     tokio::spawn(async move {
         // --- GPU mode (system76-power) ---
