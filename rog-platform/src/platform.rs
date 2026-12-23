@@ -50,7 +50,7 @@ impl RogPlatform {
     pub fn get_platform_profile(&self) -> Result<String> {
         let profile = read_attr_string(&to_device(&self.pp_path)?, "platform_profile")?;
         if profile.trim() == "custom" && self.split_low_power_active() {
-            return Ok(PlatformProfile::Quiet.to_string());
+            return Ok(<&str>::from(PlatformProfile::Quiet).to_owned());
         }
         Ok(profile)
     }
@@ -62,12 +62,7 @@ impl RogPlatform {
         if matches!(profile, PlatformProfile::Quiet | PlatformProfile::LowPower)
             && let Some(handlers) = self.split_low_power_handlers()
         {
-            for (dir, name) in handlers {
-                let path = dir.join("profile");
-                std::fs::write(&path, name)
-                    .map_err(|e| PlatformError::IoPath(path.display().to_string(), e))?;
-            }
-            return Ok(());
+            return write_handler_profiles(&handlers);
         }
         write_attr_string(&mut to_device(&self.pp_path)?, "platform_profile", value)
     }
@@ -75,15 +70,15 @@ impl RogPlatform {
     /// The acpi platform_profile_choices, plus `Quiet` when the low-power
     /// profile is only reachable per handler.
     pub fn get_platform_profile_choices(&self) -> Result<Vec<PlatformProfile>> {
-        let mut choices =
-            read_attr_string_array(&to_device(&self.pp_path)?, "platform_profile_choices")?;
-        if !choices.contains(&PlatformProfile::Quiet)
-            && !choices.contains(&PlatformProfile::LowPower)
-            && self.split_low_power_handlers().is_some()
-        {
+        let mut choices = self.legacy_platform_profile_choices()?;
+        if self.split_low_power_handlers().is_some() {
             choices.insert(0, PlatformProfile::Quiet);
         }
         Ok(choices)
+    }
+
+    fn legacy_platform_profile_choices(&self) -> Result<Vec<PlatformProfile>> {
+        read_attr_string_array(&to_device(&self.pp_path)?, "platform_profile_choices")
     }
 
     /// With several platform_profile handlers the legacy interface only lists
@@ -93,6 +88,11 @@ impl RogPlatform {
     /// the name of its low-power profile, or `None` if the legacy interface
     /// already works or some handler has no low-power profile.
     fn split_low_power_handlers(&self) -> Option<Vec<(PathBuf, &'static str)>> {
+        let legacy = self.legacy_platform_profile_choices().ok()?;
+        if legacy.contains(&PlatformProfile::Quiet) || legacy.contains(&PlatformProfile::LowPower) {
+            return None;
+        }
+
         let entries = std::fs::read_dir(PLATFORM_PROFILE_CLASS).ok()?;
         let mut handlers = Vec::new();
         for entry in entries.flatten() {
@@ -153,6 +153,28 @@ impl RogPlatform {
             "asus-nb-wmi not found".into(),
         ))
     }
+}
+
+/// Write each handler's profile. If one fails, the handlers already written are
+/// put back so they don't end up in different modes.
+fn write_handler_profiles(handlers: &[(PathBuf, &str)]) -> Result<()> {
+    let mut written: Vec<(PathBuf, String)> = Vec::new();
+    for (dir, name) in handlers {
+        let path = dir.join("profile");
+        let previous = read_trimmed(&path);
+        if let Err(e) = std::fs::write(&path, name) {
+            for (path, previous) in written {
+                if let Err(e) = std::fs::write(&path, previous) {
+                    warn!("Could not restore {}: {e}", path.display());
+                }
+            }
+            return Err(PlatformError::IoPath(path.display().to_string(), e));
+        }
+        if let Some(previous) = previous {
+            written.push((path, previous));
+        }
+    }
+    Ok(())
 }
 
 fn read_trimmed(path: &Path) -> Option<String> {
@@ -419,7 +441,26 @@ pub fn get_fan_rpms() -> (i32, i32, i32) {
 
 #[cfg(test)]
 mod tests {
-    use crate::platform::PlatformProfile;
+    use crate::platform::{PlatformProfile, write_handler_profiles};
+
+    #[test]
+    fn failed_handler_write_restores_the_others() {
+        let root = std::env::temp_dir().join(format!("rog-platform-test-{}", std::process::id()));
+        let first = root.join("platform-profile-0");
+        let missing = root.join("platform-profile-1");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::write(first.join("profile"), "balanced\n").unwrap();
+
+        let result = write_handler_profiles(&[
+            (first.clone(), "low-power"),
+            (missing, "quiet"),
+        ]);
+        let profile = std::fs::read_to_string(first.join("profile")).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert!(result.is_err());
+        assert_eq!(profile, "balanced");
+    }
 
     // asus-wmi only ever exposes these
     const ASUS_WMI: &[PlatformProfile] = &[
