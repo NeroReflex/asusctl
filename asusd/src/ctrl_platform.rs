@@ -213,6 +213,7 @@ impl CtrlPlatform {
         set_config_or_default(
             attrs,
             &mut *self.config.lock().await,
+            &self.power,
             power_plugged,
             profile,
         )
@@ -781,6 +782,7 @@ impl CtrlPlatform {
             set_config_or_default(
                 &self.attributes,
                 &mut *self.config.lock().await,
+                &self.power,
                 power_plugged == 1,
                 profile,
             )

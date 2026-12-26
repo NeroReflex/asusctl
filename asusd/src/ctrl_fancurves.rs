@@ -90,6 +90,7 @@ impl CtrlFanCurveZbus {
         set_config_or_default(
             &attrs,
             &mut *platform_config.lock().await,
+            power,
             power_plugged == 1,
             profile,
         )
