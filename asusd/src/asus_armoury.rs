@@ -658,6 +658,7 @@ pub async fn start_attributes_zbus(
 pub async fn set_config_or_default(
     attrs: &FirmwareAttributes,
     config: &mut Config,
+    power: &AsusPower,
     power_plugged: bool,
     profile: PlatformProfile,
 ) {
@@ -670,6 +671,21 @@ pub async fn set_config_or_default(
                 if !tuning.enabled {
                     debug!("Tuning group is not enabled, skipping");
                     continue;
+                }
+
+                // Limits are live: the kernel swaps them between AC and DC.
+                // power_plugged can be stale (callers await before calling), so
+                // only repair the group the live limits belong to. Read the
+                // power state after the limits so a switch in between is caught.
+                let limits = (attr.refresh_min_value(), attr.refresh_max_value());
+                let source_matches = power
+                    .get_online()
+                    .is_ok_and(|online| (online == 1) == power_plugged);
+                if source_matches && let (Some(min), Some(max)) = limits {
+                    changed |= fit_target_to_limits(&mut tuning.group, name, min, max);
+                    if min == max {
+                        continue;
+                    }
                 }
 
                 let target_val = tuning.group.get(&name).copied();
@@ -763,5 +779,91 @@ pub async fn set_config_or_default(
     }
     if changed {
         config.write();
+    }
+}
+
+/// Fix a stored PPT target the kernel can never accept in the current power
+/// state. min == max means the attribute is not tunable there (the kernel
+/// rejects every write), so the target is dropped; otherwise it is clamped.
+/// Returns true if the group changed.
+fn fit_target_to_limits(
+    group: &mut HashMap<FirmwareAttribute, i32>,
+    name: FirmwareAttribute,
+    min: i32,
+    max: i32,
+) -> bool {
+    if min == max {
+        if let Some(old) = group.remove(&name) {
+            info!(
+                "PPT {} is not tunable in this power state: dropping stored target {old}",
+                <&str>::from(name)
+            );
+            return true;
+        }
+        return false;
+    }
+    match group.get_mut(&name) {
+        Some(tune) if !(min..=max).contains(tune) => {
+            let clamped = (*tune).clamp(min, max);
+            warn!(
+                "PPT {} target {tune} is outside {min}..={max}: clamping to {clamped}",
+                <&str>::from(name)
+            );
+            *tune = clamped;
+            true
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_target_to_limits_cases() {
+        let mut g = HashMap::from([
+            (FirmwareAttribute::PptPl1Spl, 90),
+            (FirmwareAttribute::PptPl2Sppt, 40),
+            (FirmwareAttribute::NvDynamicBoost, 20),
+        ]);
+        // AC values on DC limits (GU605M: PL1 25..=35)
+        assert!(fit_target_to_limits(
+            &mut g,
+            FirmwareAttribute::PptPl1Spl,
+            25,
+            35
+        ));
+        assert_eq!(g[&FirmwareAttribute::PptPl1Spl], 35);
+        // in range: untouched
+        assert!(!fit_target_to_limits(
+            &mut g,
+            FirmwareAttribute::PptPl2Sppt,
+            38,
+            53
+        ));
+        assert_eq!(g[&FirmwareAttribute::PptPl2Sppt], 40);
+        // below min
+        assert!(fit_target_to_limits(
+            &mut g,
+            FirmwareAttribute::PptPl2Sppt,
+            45,
+            53
+        ));
+        assert_eq!(g[&FirmwareAttribute::PptPl2Sppt], 45);
+        // not tunable on DC (min == max == 0): dropped, then no-op
+        assert!(fit_target_to_limits(
+            &mut g,
+            FirmwareAttribute::NvDynamicBoost,
+            0,
+            0
+        ));
+        assert!(!g.contains_key(&FirmwareAttribute::NvDynamicBoost));
+        assert!(!fit_target_to_limits(
+            &mut g,
+            FirmwareAttribute::NvDynamicBoost,
+            0,
+            0
+        ));
     }
 }
